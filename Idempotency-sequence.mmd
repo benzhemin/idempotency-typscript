@@ -1,0 +1,234 @@
+%%{init: {'theme': 'natural'}}%%
+sequenceDiagram
+    autonumber
+
+    participant C as 📱 Client
+    participant M as 🛡️ Middleware<br/>(idempotencyMiddleware)
+    participant R as ⚡ Redis
+    participant CT as ⚙️ Controller<br/>(Route Handler)
+    participant DB as 🗄️ PostgreSQL
+
+    %% ═══════════════════════════════════════════════════
+    %% SCENARIO A: HAPPY PATH — FIRST REQUEST
+    %% ═══════════════════════════════════════════════════
+
+    rect rgb(200, 230, 255)
+        Note over C,DB: 🟢 SCENARIO A — Happy Path (First Request)
+
+        C->>+M: POST /api/v1/payments<br/>Idempotency-Key: 550e8400-...<br/>Body: {amount:9999, currency:"usd"}
+
+        Note right of M: Step 1: Method Check<br/>POST ∈ [POST,PATCH,PUT] → ✓<br/>Extract header → key exists<br/>UUID v4 regex → valid ✓<br/>SHA-256(body) → fingerprint "a1b2c3..."
+
+        M->>+R: GET idempotency:550e8400-...
+        R-->>-M: null (key not found)
+
+        Note right of M: Step 2 Result:<br/>No existing record → new request
+
+        M->>+R: SET idempotency:lock:550e8400-...<br/>"1" PX 10000 NX
+        R-->>-M: "OK" (lock acquired)
+
+        Note right of M: Step 3: Lock acquired<br/>NX = only if not exists<br/>PX 10000 = auto-expire 10s
+
+        M->>+R: SET idempotency:550e8400-...<br/>{state:"processing", fingerprint:"a1b2c3..."}<br/>EX 86400
+        R-->>-M: OK
+
+        Note right of M: Step 4: Mark processing<br/>Concurrent retries will see this state<br/>TTL 24h safety net
+
+        Note right of M: Step 5: Monkey-patch res.json()<br/>Save original → wrap with interceptor<br/>Interceptor captures statusCode + body
+
+        M->>+CT: next() → route handler executes
+
+        CT->>+DB: INSERT payment (status: pending)
+        DB-->>-CT: OK
+        Note right of CT: Call Stripe/Adyen API...
+        CT->>+DB: UPDATE payment SET status='completed'
+        DB-->>-CT: OK
+
+        CT->>M: res.status(201).json({id, amount, status})
+
+        Note right of M: ⚡ Interceptor fires!<br/>Captures statusCode=201 + body
+
+        M--)R: SET idempotency:550e8400-...<br/>{state:"completed", statusCode:201,<br/>body:"{...}", fingerprint:"a1b2c3..."}<br/>EX 86400
+        Note right of R: Async — does NOT block response
+
+        M--)R: DEL idempotency:lock:550e8400-...
+        Note right of R: Lock released (async)
+
+        M-->>-C: HTTP 201 Created<br/>{id:"pay_17085...", status:"completed"}
+        deactivate CT
+    end
+
+    %% ═══════════════════════════════════════════════════
+    %% SCENARIO B: REPLAY — CACHED RESPONSE
+    %% ═══════════════════════════════════════════════════
+
+    rect rgb(230, 210, 255)
+        Note over C,DB: 🟣 SCENARIO B — Replay (Client Retries, Same Key + Same Body)
+
+        C->>+M: POST /api/v1/payments<br/>Idempotency-Key: 550e8400-... ← SAME KEY<br/>Body: {amount:9999, currency:"usd"} ← SAME BODY
+
+        Note right of M: Fingerprint = SHA-256(body)<br/>→ "a1b2c3..." (matches original)
+
+        M->>+R: GET idempotency:550e8400-...
+        R-->>-M: {state:"completed", statusCode:201,<br/>body:"{...}", fingerprint:"a1b2c3..."}
+
+        Note right of M: Record found! state=completed<br/>Compare fingerprints:<br/>"a1b2c3..." === "a1b2c3..." ✓ MATCH
+
+        Note over CT,DB: ❌ Controller NEVER runs<br/>❌ No DB queries<br/>❌ No Stripe calls<br/>❌ Zero side effects
+
+        M-->>-C: HTTP 201 Created<br/>X-Idempotent-Replayed: true<br/>{id:"pay_17085...", status:"completed"}<br/>← Exact same response from cache
+    end
+
+    %% ═══════════════════════════════════════════════════
+    %% SCENARIO C: KEY REUSE — DIFFERENT BODY
+    %% ═══════════════════════════════════════════════════
+
+    rect rgb(255, 220, 220)
+        Note over C,DB: 🔴 SCENARIO C — Key Reuse (Same Key, DIFFERENT Body)
+
+        C->>+M: POST /api/v1/payments<br/>Idempotency-Key: 550e8400-... ← SAME KEY<br/>Body: {amount:5000, currency:"eur"} ← DIFFERENT!
+
+        Note right of M: Fingerprint = SHA-256(new body)<br/>→ "f9e8d7..." (≠ "a1b2c3...")
+
+        M->>+R: GET idempotency:550e8400-...
+        R-->>-M: {state:"completed",<br/>fingerprint:"a1b2c3..."}
+
+        Note right of M: ⚠️ Fingerprint MISMATCH!<br/>"a1b2c3..." ≠ "f9e8d7..."<br/>Client is reusing key for<br/>a different operation
+
+        M-->>-C: HTTP 422 Unprocessable Entity<br/>{error:"IDEMPOTENCY_KEY_REUSE",<br/>message:"Generate a new key"}
+    end
+
+    %% ═══════════════════════════════════════════════════
+    %% SCENARIO D: CONCURRENT RACE CONDITION
+    %% ═══════════════════════════════════════════════════
+
+    rect rgb(255, 248, 200)
+        Note over C,DB: 🟡 SCENARIO D — Concurrent Race (Two Requests, Same Key)
+
+        par Request A (T+0ms)
+            C->>+M: [REQ A] POST /payments Key: 550e8400-...
+            M->>+R: GET idempotency:550e8400-...
+            R-->>-M: null (not found)
+        and Request B (T+2ms)
+            C->>+M: [REQ B] POST /payments Key: 550e8400-...
+            M->>+R: GET idempotency:550e8400-...
+            R-->>-M: null (ALSO not found — TOCTOU gap!)
+        end
+
+        Note over M,R: Both pass Step 2 → Race to acquire lock
+
+        M->>+R: [REQ A] SET lock:550e8400... NX
+        R-->>-M: "OK" → A wins lock ✓
+
+        M->>+R: [REQ B] SET lock:550e8400... NX
+        R-->>-M: null → B loses lock ✗
+
+        M-->>C: [REQ B] HTTP 409 Conflict<br/>{error:"CONCURRENT_REQUEST",<br/>retryAfterSeconds:1}
+        deactivate M
+
+        Note right of M: Request A proceeds normally<br/>(same as Scenario A, steps 6-13)
+
+        M->>+R: [REQ A] SET processing...
+        R-->>-M: OK
+        M->>+CT: next()
+        CT->>DB: Business logic...
+        CT->>M: res.json(body)
+        M--)R: SET completed...
+        M--)R: DEL lock
+        M-->>-C: [REQ A] HTTP 201 Created
+        deactivate CT
+
+        Note over C,M: ⏱️ 1 second later — Client B retries
+
+        C->>+M: [REQ B retry] POST /payments Key: 550e8400-...
+        M->>+R: GET idempotency:550e8400-...
+        R-->>-M: {state:"completed"} ← A's cached result
+        M-->>-C: HTTP 201 Created<br/>X-Idempotent-Replayed: true
+    end
+
+    %% ═══════════════════════════════════════════════════
+    %% SCENARIO E: REQUEST IN PROGRESS
+    %% ═══════════════════════════════════════════════════
+
+    rect rgb(200, 240, 255)
+        Note over C,DB: 🔵 SCENARIO E — Retry While Still Processing
+
+        C->>+M: POST /payments Key: 550e8400-...<br/>(arrives while A is still processing)
+
+        M->>+R: GET idempotency:550e8400-...
+        R-->>-M: {state:"processing",<br/>fingerprint:"a1b2c3..."}
+
+        Note right of M: Record exists with state="processing"<br/>Another request is still executing
+
+        M-->>-C: HTTP 409 Conflict<br/>{error:"REQUEST_IN_PROGRESS",<br/>retryAfterSeconds:2}
+    end
+
+    %% ═══════════════════════════════════════════════════
+    %% SCENARIO F: SERVER FAILURE
+    %% ═══════════════════════════════════════════════════
+
+    rect rgb(255, 235, 210)
+        Note over C,DB: 🟠 SCENARIO F — Server Failure During Processing
+
+        C->>+M: POST /payments Key: abc123-...
+
+        M->>+R: GET idempotency:abc123-...
+        R-->>-M: null
+        M->>+R: SET lock:abc123... NX
+        R-->>-M: OK
+        M->>+R: SET {state:"processing"} EX 86400
+        R-->>-M: OK
+
+        M->>+CT: next()
+        CT->>DB: INSERT payment...
+        Note over CT: 💥 Stripe API throws error!<br/>StripeConnectionError
+
+        CT-->>M: Error propagates
+        deactivate CT
+
+        Note right of M: catch block executes
+
+        M->>+R: DEL idempotency:abc123-...<br/>(markFailed — delete record)
+        R-->>-M: OK
+
+        M->>+R: DEL lock:abc123-...<br/>(releaseLock)
+        R-->>-M: OK
+
+        M-->>-C: HTTP 500 Internal Server Error<br/>{error:"PAYMENT_FAILED"}
+
+        Note over C,R: Key is cleared → Client can safely retry
+
+        C->>+M: RETRY: POST /payments Key: abc123-...
+        M->>+R: GET idempotency:abc123-...
+        R-->>-M: null (was deleted by markFailed)
+
+        Note right of M: Clean slate → processes as<br/>new request (Scenario A)
+
+        M->>R: SET lock... → SET processing... → next()
+        M-->>-C: HTTP 201 Created ✓
+    end
+
+    %% ═══════════════════════════════════════════════════
+    %% SCENARIO G: MISSING KEY
+    %% ═══════════════════════════════════════════════════
+
+    rect rgb(235, 235, 245)
+        Note over C,DB: ⚪ SCENARIO G — Missing / Invalid Key
+
+        C->>+M: POST /payments (NO Idempotency-Key header)
+
+        alt required: true (payment routes)
+            M-->>C: HTTP 400 Bad Request<br/>{error:"MISSING_IDEMPOTENCY_KEY"}
+        else required: false (order routes)
+            M->>CT: next() — skip idempotency entirely
+            CT->>DB: Business logic runs normally
+            CT-->>C: HTTP 201 Created (no caching)
+        end
+        deactivate M
+
+        C->>+M: POST /payments<br/>Idempotency-Key: not-a-uuid
+
+        Note right of M: UUID v4 regex fails
+
+        M-->>-C: HTTP 400 Bad Request<br/>{error:"INVALID_IDEMPOTENCY_KEY"}
+    end
